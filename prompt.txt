@@ -1,0 +1,264 @@
+项目名称：
+基于 MSPM0G3519 的数字化语音采集与回放系统
+
+硬件平台：
+- MCU：MSPM0G3519
+- 开发方式：TI MSPM0 SDK + SysConfig
+- 代码生成时优先使用 SysConfig 配置外设与引脚，不要手写错误的 pinmux。
+- 所有外设引脚必须结合已有 MSPM0G3519 开发板引脚分配表配置，尤其注意 ADC、DAC、按键、OLED/LCD、Flash、UART 测试端口等。
+
+系统总体功能：
+设计并实现一个数字化语音采集与回放系统，整体信号链如下：
+
+采集链路：
+拾音器 / 麦克风
+-> 前置放大器
+-> 带通滤波器
+-> 加法器 / 偏置电路
+-> MSPM0G3519 ADC
+-> Flash 存储
+
+回放链路：
+Flash 语音数据
+-> MSPM0G3519 DAC
+-> 带通滤波器
+-> 功率放大器
+-> 8Ω / 2W 喇叭
+
+人机交互：
+- 键盘 / 按键用于控制录音、播放、停止、模式切换等。
+- 液晶屏 / OLED 用于显示当前状态、采样率、录音时长、播放状态、测试信息等。
+
+核心指标要求：
+1. ADC 采样率设置为 8kHz。
+2. DAC 转换 / 更新速率设置为 8kHz。
+3. 系统必须支持语音直采直放功能：
+   - ADC 以 8kHz 采集音频。
+   - DAC 以 8kHz 输出音频。
+   - 输出语音不能有明显失真。
+   - 同时需要输出一个与采样频率一致的采样率测试端口信号，便于示波器测量。
+4. 系统必须支持语音存储与回放功能：
+   - 能够采集并存储至少 10 秒语音。
+   - 能够从 Flash 中读取语音数据并回放。
+   - 回放语音不能有明显失真。
+5. 采样信号频率测量要求：
+   - 在直采直放功能下，测量 AD 采样信号频率。
+   - 测量结果相对误差小于 1%。
+6. 信噪比要求：
+   - 输入为 1kHz、峰峰值 30mV 的正弦信号时，功率放大器输出负载为 8Ω，输出信号峰峰值应大于 4V。
+   - 系统信噪比 SNR ≥ 30dB。
+7. 语音采集时长越长越好。
+8. 尽量提高回放语音信号质量。
+9. 可以增加其他扩展功能，例如：
+   - 音量调节
+   - 录音时长显示
+   - 播放进度显示
+   - 多段录音
+   - 简单菜单
+   - 串口调试输出
+   - 采样率校准
+   - 简单数字滤波
+   - 峰值检测 / 音量电平显示
+
+ADC 配置要求：
+1. 使用 MSPM0G3519 的 ADC 采集前端模拟语音信号。
+2. ADC 采样率必须配置为 8kHz。
+3. ADC 输入信号来自前置放大、带通滤波、加法器之后的模拟信号。
+4. 由于 MCU ADC 不能采集负电压，外部加法器 / 偏置电路应将音频信号抬升到 ADC 可采范围内。
+5. ADC 数据需要按固定采样周期读取，不能用不稳定的 while 空延时采样。
+6. 优先使用 Timer 触发 ADC 采样，保证采样率稳定。
+7. 需要输出一个采样率测试 GPIO：
+   - 每次 ADC 采样时翻转一次或输出同步脉冲。
+   - 用于示波器测量实际采样频率。
+8. 如果使用 DMA，将 ADC 采样数据搬运到缓冲区，避免 CPU 阻塞。
+9. ADC 采样数据应进行必要的格式转换：
+   - 去除直流偏置
+   - 限幅
+   - 转换为 DAC 可输出的数据格式
+   - 存储到 Flash 时可使用 8-bit 或 12-bit 压缩格式，视 Flash 容量与实现难度选择
+
+DAC 配置要求，必须重点注意：
+1. 使用 MSPM0G3519 的 DAC 输出回放语音。
+2. DAC 更新速率必须为 8kHz，与 ADC 采样率一致。
+3. DAC 输出引脚固定使用开发板上的 DAC 引脚：
+   - DAC = PA15
+4. 在 SysConfig 中启用 DAC0 / DAC 模块。
+5. 将 DAC 输出绑定到 PA15。
+6. PA15 必须作为模拟输出使用，不允许再配置为 GPIO、LED、UART、SPI、I2C、PWM 或其他数字功能。
+7. 不要开启 PA15 的普通数字输出驱动。
+8. DAC 原始输出范围按 12 位处理：
+   - raw = 0 ~ 4095
+9. DAC 输出电压换算：
+   - raw = voltage / VREF * 4095
+10. 如果使用 3.3V 作为参考电压：
+    - 0V 对应 0
+    - 1.65V 对应约 2048
+    - 3.3V 对应 4095
+11. 输出音频时，DAC 数据应带有中点偏置：
+    - 静音时 DAC 输出约为 VREF / 2
+    - 以 12 位 DAC 为例，静音 raw 约为 2048
+12. DAC 不能直接驱动 8Ω 喇叭，必须经过后级带通滤波器和功率放大器。
+13. DAC 更新必须由 Timer 中断或 DMA 定时驱动，不能用 while 空循环延时输出音频。
+14. 代码必须封装 DAC 模块：
+    - DAC_init()
+    - DAC_setRaw(uint16_t raw)
+    - DAC_setVoltage(float voltage)
+    - DAC_startPlayback()
+    - DAC_stopPlayback()
+
+Flash 存储要求：
+1. 系统需要存储至少 10 秒语音。
+2. 采样率为 8kHz，因此 10 秒至少有：
+   - 8000 samples/s × 10 s = 80000 samples
+3. 如果每个采样点存 8 bit，则至少需要：
+   - 80000 bytes ≈ 78.1 KB
+4. 如果每个采样点存 12 bit 或 16 bit，则至少需要：
+   - 160000 bytes ≈ 156.25 KB
+5. MSPM0G3519 有足够 Flash / SRAM 资源，但不能把 10 秒完整 16-bit 音频全部放在 RAM 中。
+6. 应使用分块缓冲策略：
+   - ADC 采样进入 RAM buffer
+   - buffer 满后写入 Flash
+   - 播放时从 Flash 分块读取到 RAM buffer
+   - DAC 定时输出
+7. 需要设计录音状态机：
+   - IDLE
+   - RECORDING
+   - RECORD_DONE
+   - PLAYING
+   - STOPPED
+8. 需要防止 Flash 写入与 ADC 实时采样冲突：
+   - 优先使用双缓冲 ping-pong buffer
+   - 一个 buffer 正在采样，另一个 buffer 写 Flash
+9. 如果实现难度较高，可以先实现 RAM 短时录放，再扩展到 Flash 长时录放。
+
+直采直放功能要求：
+1. 实现实时 audio passthrough：
+   - ADC 采样
+   - 简单处理
+   - DAC 输出
+2. ADC 和 DAC 均为 8kHz。
+3. 输出语音应无明显失真。
+4. 直采直放模式下，优先保证实时性。
+5. 可以用环形缓冲区实现：
+   - ADC 写入 buffer
+   - DAC 读取 buffer
+6. 注意 ADC 输入带有偏置，DAC 输出也需要以中点为静音基准。
+7. 如果输出失真，需要检查：
+   - ADC 输入是否削顶
+   - DAC 输出是否削顶
+   - 偏置是否正确
+   - 采样率是否稳定
+   - buffer 是否 underrun / overrun
+
+按键 / 键盘功能要求：
+1. 至少配置以下按键功能：
+   - REC：开始录音
+   - PLAY：开始播放
+   - STOP：停止录音或播放
+   - MODE：切换直采直放 / 录音 / 回放模式
+2. 可以使用开发板上的 USER_KEY 或 EVM_B 的 SW1~SW8。
+3. 按键必须做消抖处理。
+4. 不要在按键中断里执行耗时任务，只设置状态标志。
+5. 主循环或状态机根据按键事件切换系统状态。
+
+OLED / 液晶屏显示要求：
+1. 使用 OLED 或 LCD 显示系统状态。
+2. 显示内容建议包括：
+   - 当前模式：直采直放 / 录音 / 播放 / 空闲
+   - 采样率：8kHz
+   - 录音时长
+   - 播放进度
+   - Flash 使用量
+   - SNR 测试提示
+   - 错误状态，例如 buffer overflow / Flash full
+3. 如果使用开发板 OLED，引脚按已有开发板引脚分配：
+   - OLED_CLK  = PB3
+   - OLED_MOSI = PB2
+   - OLED_DC   = PC8
+   - OLED_CS   = PC9
+   - OLED_RES  = PB23
+4. OLED 的 SPI 和 GPIO 引脚不能与其他功能冲突。
+
+测试接口要求：
+1. 前置放大器、滤波器、加法器、功率放大器的输入输出端都需要预留测试端口。
+2. MCU 侧需要提供采样率测试 GPIO。
+3. 基本要求中带通滤波器验收需要断开前后级，用示波器独立测量。
+4. 基本要求中功放与信噪比测试时，需要断开拾音器，在前置放大器输入端接入信号源。
+5. 可以用 8Ω 电阻模拟扬声器负载。
+6. 功率放大器最终负载为 8Ω / 2W 喇叭。
+
+模拟前端要求：
+1. 前置放大器：
+   - 电压增益可调。
+   - 输入阻抗 ≥ 10kΩ。
+   - 输出波形无削波、无明显失真。
+2. 带通滤波器：
+   - -3dB 带宽范围：300Hz ~ 3.4kHz。
+   - 误差不超过 10%。
+   - 1kHz ~ 2.2kHz 通带内增益起伏小于 1dB。
+   - 50Hz 处增益下降超过 40dB。
+   - 8kHz 处增益下降超过 20dB。
+3. 加法器 / 偏置电路：
+   - 将交流音频信号抬升到 ADC 可采集范围。
+   - 避免输入低于 GND 或高于 ADC 参考电压。
+4. 功率放大器：
+   - 负载为 8Ω。
+   - 输入为 1kHz、30mVpp 正弦信号时，输出峰峰值 > 4V。
+   - SNR ≥ 30dB。
+   - 最终负载为 8Ω / 2W 喇叭。
+
+软件结构要求：
+请按模块化方式生成代码，建议文件结构如下：
+
+main.c
+board_app.c / board_app.h
+adc_audio.c / adc_audio.h
+dac_audio.c / dac_audio.h
+audio_buffer.c / audio_buffer.h
+flash_audio.c / flash_audio.h
+key_app.c / key_app.h
+display_app.c / display_app.h
+audio_state_machine.c / audio_state_machine.h
+debug_test.c / debug_test.h
+
+核心函数建议：
+- Board_init()
+- AudioSystem_init()
+- AudioSystem_task()
+- ADC_Audio_init()
+- ADC_Audio_start()
+- ADC_Audio_stop()
+- DAC_Audio_init()
+- DAC_Audio_start()
+- DAC_Audio_stop()
+- DAC_Audio_setRaw()
+- FlashAudio_erase()
+- FlashAudio_writeBlock()
+- FlashAudio_readBlock()
+- Key_scan()
+- Display_showStatus()
+- Audio_enterPassthroughMode()
+- Audio_startRecord()
+- Audio_startPlayback()
+- Audio_stop()
+
+状态机要求：
+系统至少包含以下状态：
+- AUDIO_IDLE
+- AUDIO_PASSTHROUGH
+- AUDIO_RECORDING
+- AUDIO_RECORD_DONE
+- AUDIO_PLAYING
+- AUDIO_ERROR
+
+代码生成注意事项：
+1. 不要把 ADC、DAC、Flash、按键、显示逻辑全部堆在 main.c。
+2. 不要使用不稳定的 delay 循环产生 8kHz 采样率。
+3. 8kHz 采样必须由 Timer / SysTick / 硬件事件 / DMA 等稳定机制产生。
+4. PA15 是 DAC 输出，必须保护。
+5. ADC 输入引脚应作为模拟输入，不能同时配置为数字 GPIO。
+6. OLED 引脚、按键引脚、DAC 引脚、ADC 引脚之间必须检查冲突。
+7. 生成代码前先列出本项目占用的全部引脚表。
+8. 如果发现引脚冲突，先报告冲突并给出替代方案，不要强行生成错误 SysConfig。
+9. 所有 SysConfig 自动生成文件保持可再生成，不要手动硬改 ti_msp_dl_config.c / ti_msp_dl_config.h。
+10. 代码中要保留清晰注释，说明 ADC 8kHz、DAC 8kHz、Flash 存储格式、DAC 中点偏置、采样率测试口等关键设计。
